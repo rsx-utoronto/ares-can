@@ -11,6 +11,16 @@
 import copy
 
 import can
+import copy
+# import rclpy
+# from rclpy.node import Node
+# from std_msgs.msg import String
+
+from ares_can_lib.rsx_python.can_utilities import *
+from ares_can_lib.rsx_python.multipacket import *
+multipacket_manager = MultipacketManager()
+assign_available_slot = multipacket_manager.assign_available_slot
+combine_multipacket_data = multipacket_manager.combine_multipacket_data
 import numpy as np
 from science.msg import SCP
 
@@ -45,14 +55,6 @@ SCI_PERIPHERAL_MULTISPECTRAL = 9
 SCI_NO_ERROR = 0  # No Error
 SCI_ERROR_GENERIC = 1  # General Error Msg
 SCI_ERROR_PP = 2
-
-# Important Constants
-AVAILABLE_MULT_PKT_SLOTS = list(range(1, 16))
-ACTIVE_MULT_PKT_SLOTS = []
-MAX_MULTIPACKETS = 17  # Maximum number of multipacket sets that can be represented
-SPEC_PACKET_SIZE = 72  # Spectrometer Packet Size
-END_PACKET_CODE = 4095  # Denotes the end of a multipacket set
-
 
 class ScienceCanPacket:
     priority: int = 0
@@ -135,84 +137,6 @@ for i in range(MAX_MULTIPACKETS):
         MULTIPACKET_BUFFER[i].append(placeholder_scp)
 
 
-def assign_available_slot():
-    # Find next available multipacket slot
-    res = AVAILABLE_MULT_PKT_SLOTS[0]
-
-    # Remove from available list and add to active list
-    AVAILABLE_MULT_PKT_SLOTS.remove(res)
-    ACTIVE_MULT_PKT_SLOTS.append(res)
-
-    # Return the slot for use
-    return res
-
-
-def free_available_slot(free_slot):
-
-    # Remove from available list and add to active list
-    AVAILABLE_MULT_PKT_SLOTS.append(free_slot)
-
-    if free_slot in ACTIVE_MULT_PKT_SLOTS:
-        ACTIVE_MULT_PKT_SLOTS.remove(free_slot)
-
-
-def print_mpkt(scp_list):
-    for scp in scp_list:
-        # print(scp)
-        # print(id(scp.data))
-        print(f"Index: {scp.extra} || Data: {scp.data}")
-    print("----------------------------------------")
-
-
-def multi_packet_manager(scp_msg):
-    cpy = copy.deepcopy(scp_msg)
-    mid = cpy.multipacket_id
-    index = cpy.extra
-    print("EXTRA: ", cpy.extra)
-    print("MID: ", cpy.multipacket_id)
-
-    if cpy.extra == END_PACKET_CODE:
-        RX_BUFFER.append(MULTIPACKET_BUFFER[mid])
-        MULTIPACKET_BUFFER.remove(MULTIPACKET_BUFFER[mid])
-        free_available_slot(mid)
-
-        return
-    # MULTIPACKET_BUFFER[mid][index].priority = cpy.priority
-    # MULTIPACKET_BUFFER[mid][index].multipacket_id = cpy.multipacket_id
-    # MULTIPACKET_BUFFER[mid][index].sender = cpy.sender
-    # MULTIPACKET_BUFFER[mid][index].receiver = cpy.receiver
-    # MULTIPACKET_BUFFER[mid][index].peripheral = cpy.peripheral
-    # MULTIPACKET_BUFFER[mid][index].extra = cpy.extra
-    # MULTIPACKET_BUFFER[mid][index].dlc = cpy.dlc
-    # for i in range(8):
-    #     MULTIPACKET_BUFFER[mid][index].data[i] = cpy.data[i]
-
-    MULTIPACKET_BUFFER[mid][index] = cpy
-
-
-# Takes in a list of scp packets part of the same multipacket message and combines them
-def combine_multipacket_data(scp_list):
-    combined_data = []
-    for scp in scp_list:
-        combined_data.append(scp.data)
-
-    res = [num for inner_arr in combined_data for num in inner_arr]
-
-    hex_chunks = [res[i : i + 2] for i in range(0, len(res), 2)]
-
-    final_res = []
-
-    for chunk in hex_chunks:
-        final_res.append(little_end_convert(chunk))
-
-    return final_res
-
-
-# Takes a hex pair and converts it to a singular number in little endian convention
-def little_end_convert(hex_pair):
-    combined_num = hex_pair[1] << 8 | hex_pair[0]
-    return combined_num
-
 
 def assemble_SCP_from_frame(can_frame: can.Message):
     rsx_sci_pkt = ScienceCanPacket()
@@ -279,7 +203,11 @@ def process_rx(can_bus):
                 if new_scp.multipacket_id == 0:
                     RX_BUFFER.append(new_scp)
                 else:
-                    multi_packet_manager(new_scp)
+                    # 
+                    completed_packet = multipacket_manager.manage(new_scp)
+                    # if multipacket is complete, append to RX_BUFFER. if not, do nothing and wait for more packets to arrive
+                    if completed_packet is not None: 
+                        RX_BUFFER.append(completed_packet)
         else:
             break
     return i
@@ -315,9 +243,7 @@ def process_ROS_topic(ros_topic):
     rsx_scp.priority = ros_topic.priority
 
     if ros_topic.receiver == SCI_MODULE_MULTISPECTRAL:
-        rsx_scp.multipacket_id = (
-            assign_available_slot()
-        )  # Assign next available multipacket ID to request
+        rsx_scp.multipacket_id = multipacket_manager.assign_available_slot() # Assign next available multipacket ID to request
     else:
         rsx_scp.multipacket_id = 0
 
@@ -347,19 +273,21 @@ def send_ROS_topic(packet):
         msg.peripheral = packet[0].peripheral
         msg.extra = packet[0].extra
         msg.dlc = packet[0].dlc
-        # Combines all data from multipacket
-        msg.data = combine_multipacket_data(packet)
+        # Combines all data from multipacket 
+        msg.data = multipacket_manager.combine_multipacket_data(packet)
 
-    # Process to send regular SCP message
-    msg.priority = packet.priority
-    msg.multipacket_id = packet.multipacket_id
-    msg.sender = packet.sender
-    msg.receiver = packet.receiver
-    msg.peripheral = packet.peripheral
-    msg.extra = packet.extra
-    msg.dlc = packet.dlc
-    msg.data = packet.data
-
+        # If the packet is not a full 8 bytes, the remaining slots in 'data' array
+        # will be filled with None, resulting in an error when outputting.
+    else:
+        # Process to send regular SCP message 
+        msg.priority = packet.priority
+        msg.multipacket_id = packet.multipacket_id
+        msg.sender = packet.sender 
+        msg.receiver = packet.receiver
+        msg.peripheral = packet.peripheral
+        msg.extra = packet.extra
+        msg.dlc = packet.dlc
+        msg.data = packet.data
     return msg
 
 
